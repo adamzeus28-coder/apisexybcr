@@ -8,18 +8,7 @@ const DEFAULT_CSKH = "@cskhzeuss";
 app.use(cors());
 app.use(express.json({ limit: "1mb" }));
 
-/**
- * Lưu trạng thái các bàn trên bộ nhớ server:
- * {
- *   [roomKey]: {
- *     ban: string,
- *     phien: number | string,
- *     history: string[],
- *     candidates: string[] | null,
- *     updatedAt: string
- *   }
- * }
- */
+// Lưu trạng thái lịch sử theo từng bàn trên RAM
 const rooms = new Map();
 
 function normalizeKey(ban) {
@@ -34,6 +23,15 @@ function cleanSeq(history) {
   return history.map((x) => String(x).trim()).filter(Boolean);
 }
 
+function parseCsvParam(val) {
+  if (typeof val !== "string" || !val.trim()) return null;
+  const arr = val
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  return arr.length > 0 ? arr : null;
+}
+
 /**
  * Nhận diện dạng cầu từ chuỗi lịch sử
  */
@@ -43,7 +41,6 @@ function detectBridgePattern(seq) {
 
   const n = seq.length;
 
-  // Đếm chuỗi bệt liên tiếp ở cuối
   let streak = 1;
   for (let i = n - 1; i > 0; i--) {
     if (seq[i] === seq[i - 1]) streak++;
@@ -53,7 +50,6 @@ function detectBridgePattern(seq) {
     return `Cầu bệt ${seq[n - 1]} (${streak} phiên)`;
   }
 
-  // Đếm nhịp xen kẽ 1-1 ở cuối
   let altCount = 1;
   for (let i = n - 1; i > 0; i--) {
     if (seq[i] !== seq[i - 1]) altCount++;
@@ -63,7 +59,6 @@ function detectBridgePattern(seq) {
     return `Cầu 1-1 (${altCount} nhịp)`;
   }
 
-  // Kiểm tra cầu 2-2 (ví dụ A, A, B, B ở cuối)
   if (n >= 4) {
     const a = seq[n - 4];
     const b = seq[n - 3];
@@ -81,7 +76,7 @@ function detectBridgePattern(seq) {
  * Thuật toán dự đoán lai:
  * 1. Weighted Frequency + Exponential Decay (0.92)
  * 2. Markov Chain bậc 2 (fallback bậc 1)
- * 3. Streak Damping (giảm nghẽn khi bệt quá dài)
+ * 3. Streak Damping
  */
 function runPredictionAlgorithm(history, candidates = null) {
   const seq = cleanSeq(history);
@@ -100,7 +95,6 @@ function runPredictionAlgorithm(history, candidates = null) {
   const decay = 0.92;
   const n = seq.length;
 
-  // 1. Trọng số suy giảm theo độ mới
   for (let i = 0; i < n; i++) {
     const item = seq[i];
     if (poolSet.has(item)) {
@@ -108,7 +102,6 @@ function runPredictionAlgorithm(history, candidates = null) {
     }
   }
 
-  // 2. Markov bậc 2 (ưu tiên khớp cặp 2 phần tử gần nhất)
   if (n >= 3) {
     const p2 = seq[n - 2];
     const p1 = seq[n - 1];
@@ -146,7 +139,6 @@ function runPredictionAlgorithm(history, candidates = null) {
     }
   }
 
-  // 3. Streak Damping
   let streak = 1;
   for (let i = n - 1; i > 0; i--) {
     if (seq[i] === seq[i - 1]) streak++;
@@ -159,7 +151,6 @@ function runPredictionAlgorithm(history, candidates = null) {
     scores[lastItem] *= penalty;
   }
 
-  // Chuẩn hóa xác suất
   let totalScore = 0;
   for (const item of pool) {
     scores[item] = Math.max(0.05, scores[item]);
@@ -190,7 +181,7 @@ function runPredictionAlgorithm(history, candidates = null) {
 }
 
 /**
- * Tạo payload JSON chuẩn theo format yêu cầu
+ * Tạo payload JSON chuẩn
  */
 function buildZeussPayload({ cskh, ban, phien, history, candidates }) {
   const seq = cleanSeq(history);
@@ -217,23 +208,37 @@ function buildZeussPayload({ cskh, ban, phien, history, candidates }) {
   };
 }
 
-// Health check cho Render
+// Mở link gốc GET / trả thẳng JSON dự đoán (hỗ trợ cả query ?ban=...&phien=...&history=T,X,T)
 app.get("/", (req, res) => {
-  res.json({
-    status: "ok",
-    service: "zeuss-algo-server",
-    cskh: DEFAULT_CSKH,
-    activeRooms: rooms.size,
-    timestamp: new Date().toISOString()
-  });
-});
-
-// Dự đoán trực tiếp từ history gửi lên
-app.post("/api/zeuss", (req, res) => {
   try {
-    const { cskh, ban, phien, history, candidates } = req.body || {};
-    const payload = buildZeussPayload({ cskh, ban, phien, history, candidates });
-    res.json(payload);
+    const { ban, phien, cskh, history, candidates } = req.query || {};
+    const parsedHistory = parseCsvParam(history) || [
+      "T",
+      "X",
+      "T",
+      "T",
+      "T",
+      "X",
+      "T",
+      "X",
+      "T"
+    ];
+    const parsedCandidates = parseCsvParam(candidates) || ["T", "X"];
+
+    const payload = buildZeussPayload({
+      cskh: cskh || DEFAULT_CSKH,
+      ban: ban || "Bàn 01",
+      phien: phien || null,
+      history: parsedHistory,
+      candidates: parsedCandidates
+    });
+
+    res.json({
+      ...payload,
+      status: "ok",
+      service: "zeuss-algo-server",
+      activeRooms: rooms.size
+    });
   } catch (err) {
     res.status(400).json({
       success: false,
@@ -243,7 +248,21 @@ app.post("/api/zeuss", (req, res) => {
   }
 });
 
-// Dự đoán chi tiết (ranking + score)
+// Dự đoán trực tiếp bằng POST
+app.post("/api/zeuss", (req, res) => {
+  try {
+    const { cskh, ban, phien, history, candidates } = req.body || {};
+    res.json(buildZeussPayload({ cskh, ban, phien, history, candidates }));
+  } catch (err) {
+    res.status(400).json({
+      success: false,
+      cskh: DEFAULT_CSKH,
+      error: err.message
+    });
+  }
+});
+
+// Dự đoán chi tiết ranking & score
 app.post("/api/predict", (req, res) => {
   try {
     const { history, candidates } = req.body || {};
@@ -256,14 +275,11 @@ app.post("/api/predict", (req, res) => {
       data
     });
   } catch (err) {
-    res.status(400).json({
-      success: false,
-      error: err.message
-    });
+    res.status(400).json({ success: false, error: err.message });
   }
 });
 
-// Nạp hoặc cập nhật lịch sử cho một bàn
+// Nạp lịch sử bàn
 app.post("/api/room/set", (req, res) => {
   try {
     const {
@@ -303,7 +319,7 @@ app.post("/api/room/set", (req, res) => {
   }
 });
 
-// Thêm 1 kết quả mới vào bàn và tự dự đoán phiên tiếp theo
+// Push thêm 1 kết quả mới vào bàn
 app.post("/api/room/push", (req, res) => {
   try {
     const { ban = "Bàn 01", result, phien = null, cskh = DEFAULT_CSKH } =
@@ -324,7 +340,9 @@ app.post("/api/room/push", (req, res) => {
 
     current.history.push(val);
     const nextPhienNumber =
-      typeof current.phien === "number" ? current.phien + 1 : current.history.length + 1;
+      typeof current.phien === "number"
+        ? current.phien + 1
+        : current.history.length + 1;
     current.phien = phien ?? nextPhienNumber;
     current.cskh = cskh || current.cskh || DEFAULT_CSKH;
     current.updatedAt = new Date().toISOString();
@@ -344,7 +362,7 @@ app.post("/api/room/push", (req, res) => {
   }
 });
 
-// Xem trạng thái và dự đoán hiện tại của 1 bàn
+// Xem trạng thái bàn theo tên
 app.get("/api/room/:ban", (req, res) => {
   try {
     const key = normalizeKey(req.params.ban);
@@ -371,7 +389,7 @@ app.get("/api/room/:ban", (req, res) => {
   }
 });
 
-// Liệt kê danh sách các bàn đang có trên server
+// Danh sách bàn đang hoạt động
 app.get("/api/rooms", (req, res) => {
   const list = Array.from(rooms.values()).map((r) => ({
     ban: r.ban,
